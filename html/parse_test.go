@@ -542,3 +542,26 @@ func TestDepthLimit(t *testing.T) {
 		})
 	}
 }
+
+// Duplicate attributes must be ignored, keeping the first occurrence, so that
+// the parsed tree (and its rendering) matches what browsers construct. If the
+// second encoding attribute was kept, the annotation-xml element would be
+// treated as an HTML integration point and the <img> would be hidden inside a
+// raw text <style> element, while browsers would execute its onerror handler.
+func TestDuplicateAttributesHTMLIntegrationPoint(t *testing.T) {
+	text := `<math><annotation-xml encoding="x" encoding="text/html"><style><img src=x onerror=alert(1)></style></annotation-xml></math>`
+	want := `| <html>
+|   <head>
+|   <body>
+|     <math math>
+|       <math annotation-xml>
+|         encoding="x"
+|         <math style>
+|     <img>
+|       onerror="alert(1)"
+|       src="x"
+`
+	if err := testParseCase(text, want, ""); err != nil {
+		t.Errorf("duplicate attributes, %q, %s", text, err)
+	}
+}
