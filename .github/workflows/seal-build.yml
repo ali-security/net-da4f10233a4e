@@ -1,0 +1,113 @@
+# Sealed-build workflow for golang.org/x/net (upstream has no GitHub Actions CI;
+# it is tested on Go's LUCI builders with `go test ./...` against the two
+# supported Go releases). Builds the module zip and runs the full test suite.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level Go test names to run (empty = full suite)"
+        required: false
+        default: ""
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.24.x", "1.25.x"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Build module zip
+        if: matrix.go == '1.24.x'
+        run: |
+          set -eo pipefail
+          helper="$RUNNER_TEMP/modzip"
+          mkdir -p "$helper"
+          cat > "$helper/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          (cd "$helper" && go mod init modzip >/dev/null 2>&1 && go get golang.org/x/mod@v0.28.0 && go build -o "$helper/modzip" .)
+          # Zip a copy of the tree without this workflow file (not part of the public module zip).
+          tree="$RUNNER_TEMP/modtree"
+          rm -rf "$tree"
+          cp -a "$GITHUB_WORKSPACE" "$tree"
+          rm -rf "$tree/.git"
+          rm -f "$tree/.github/workflows/seal-build.yml"
+          mkdir -p "$RUNNER_TEMP/build_output"
+          "$helper/modzip" golang.org/x/net v0.45.0 "$tree" "$RUNNER_TEMP/build_output/v0.45.0.zip"
+          unzip -l "$RUNNER_TEMP/build_output/v0.45.0.zip" | tail -1
+          cp -r "$RUNNER_TEMP/build_output" build_output_seal
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -o pipefail
+          if [ -n "$TEST_FILTER" ]; then
+            go test -v -run "^($(echo "$TEST_FILTER" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/scoped.log"
+            for t in $TEST_FILTER; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/scoped.log" || { echo "selected test $t did not run"; exit 1; }
+            done
+            echo "TEST SUMMARY (scoped): $(grep -c -- '--- PASS' "$RUNNER_TEMP/scoped.log") passed, $(grep -c -- '--- FAIL' "$RUNNER_TEMP/scoped.log") failed"
+          else
+            rc=0
+            go test -v ./... > "$RUNNER_TEMP/full.log" 2>&1 || rc=$?
+            cat "$RUNNER_TEMP/full.log"
+            echo "================ package results ================"
+            awk '/^(ok|FAIL|\?)[[:space:]]/' "$RUNNER_TEMP/full.log"
+            echo "================ failed tests ================"
+            awk '/^[[:space:]]*--- FAIL/' "$RUNNER_TEMP/full.log"
+            echo "================ skipped top-level tests (name: reason) ================"
+            awk '/^=== (RUN|CONT|PAUSE)[[:space:]]/{cur=$3; next}
+                 /^[[:space:]]+[^[:space:]]+_test\.go:[0-9]+: /{r=$0; sub(/^[[:space:]]+/,"",r); reason[cur]=r; next}
+                 /^--- SKIP: /{pend[++n]=$3 ": " ((($3) in reason) ? reason[$3] : "(no reason logged)"); next}
+                 /^(ok|FAIL)[[:space:]]+[^[:space:]]+/{for(i=1;i<=n;i++) print $2 "." pend[i]; n=0; delete reason}' "$RUNNER_TEMP/full.log" | sort -u
+            case "${{ matrix.go }}" in
+              1.24.*) echo "NOTE: the http2 package's tests are built only for go1.25+ (//go:build go1.25, they use testing/synctest), so this go1.24 leg runs fewer tests; the go1.25.x leg runs the full http2 suite." ;;
+            esac
+            echo "TEST SUMMARY: $(grep -c '^--- PASS' "$RUNNER_TEMP/full.log") top-level tests passed, $(grep -c '^--- FAIL' "$RUNNER_TEMP/full.log") failed, $(grep -c '^--- SKIP' "$RUNNER_TEMP/full.log") skipped (go ${{ matrix.go }})"
+            exit $rc
+          fi
+
+      - name: Upload module zip
+        if: matrix.go == '1.24.x'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-zip
+          path: build_output_seal/v0.45.0.zip
+          if-no-files-found: error
